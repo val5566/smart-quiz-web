@@ -758,6 +758,7 @@ def _has_critical_defect(questions: list) -> bool:
     return False
 
 
+# 第6周工程优化：严格限制 AI 输出范围，加入重试机制防止幻觉污染。
 def generate_questions(note: str, subject: str, grade: str, question_type: str = "单选题", max_retries: int = 2) -> list:
     client = get_client()
     last_error = None
