@@ -22,7 +22,7 @@
 ### 1. 安装依赖
 ```bash
 pip install -r requirements.txt
-## 三、三不原则 (Out-of-Scope Rule)
+## 三不原则 (Out-of-Scope Rule)
 为了防止功能膨胀，本项目当前绝对不做的三件事：
 1. 绝不引入云端账号系统（数据仅存本地 SQLite）。
 2. 绝不接入付费的外部大模型 API（仅使用本地 Ollama）。
