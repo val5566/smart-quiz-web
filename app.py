@@ -14,12 +14,64 @@ API_KEY = "ollama"                             # 本地模型固定写这个，�
 BASE_URL = "http://localhost:11434/v1"         # 本地 Ollama 的默认地址
 MODEL_NAME = "qwen2.5:7b"                      # 你电脑上跑的模型名字
 DB_PATH = "wrong_questions.db"
+NOTE_MAX_CHARS = 800                           # 笔记字数上限，防止超出模型上下文窗口
+
+# ============ 广告位配置（商业化预留，默认关闭）============
+# 答辩演示时把 ADS_ENABLED 改为 True 即可看到效果。
+# 设计原则：
+#   1. 与出题/判分逻辑完全隔离（render_ad 不接收任何笔记或题目数据）；
+#   2. 仅展示教育类静态广告，不接入采集用户数据的第三方 SDK，保护"本地隐私"卖点；
+#   3. 面向含初中/高中用户，广告内容限定为合规的教辅/课程类，不含游戏、借贷等。
+ADS_ENABLED = False
+AD_SLOTS = {
+    "generate_wait": {"title": "配套教辅推荐", "desc": "《同步练习册 · 章节精讲》— 结合笔记巩固知识点"},
+    "after_score":   {"title": "学习提升", "desc": "考前冲刺专题课 · 薄弱知识点专项突破"},
+    "sidebar":       {"title": "学习工具", "desc": "错题打印 / 思维导图模板，助力高效复习"},
+}
+
+
+def render_ad(slot: str):
+    """渲染一个只读广告位占位卡片；与出题/判分完全隔离。
+
+    上线时可将本函数替换为真实广告联盟/自营广告挂载点，
+    但需保持"不接收题目与笔记数据"的隔离约定。
+    """
+    if not ADS_ENABLED or slot not in AD_SLOTS:
+        return
+    ad = AD_SLOTS[slot]
+    st.markdown(
+        f"<div style='border:1px dashed #d0d7de;border-radius:8px;padding:10px 14px;"
+        f"margin:8px 0;background:#fafbfc;font-size:13px;color:#57606a;'>"
+        f"<span style='font-size:11px;background:#eaeef2;padding:1px 6px;border-radius:4px;"
+        f"margin-right:8px;'>广告</span>"
+        f"<b style='color:#24292f;'>{ad['title']}</b> ｜ {ad['desc']}"
+        f"</div>",
+        unsafe_allow_html=True,
+    )
 
 st.set_page_config(page_title="AI课程笔记自测", page_icon="📝", layout="centered")
 
 
 def get_client() -> OpenAI:
     return OpenAI(api_key=API_KEY, base_url=BASE_URL)
+
+
+def check_ollama_available() -> tuple[bool, str]:
+    """检测本地 Ollama 服务是否可达，返回 (是否可达, 错误提示)。
+
+    使用标准库 urllib，不引入额外依赖；BASE_URL 形如 http://localhost:11434/v1，
+    去掉末尾的 /v1 后请求原生端点 /api/tags。
+    """
+    import urllib.request
+
+    host = re.sub(r"/v1/?$", "", BASE_URL)
+    try:
+        with urllib.request.urlopen(f"{host}/api/tags", timeout=2) as resp:
+            if resp.status == 200:
+                return True, ""
+            return False, f"Ollama 服务返回异常状态码：{resp.status}"
+    except Exception:
+        return False, "无法连接到本地 Ollama 服务。"
 
 
 # ============ 数据库相关函数 ============
@@ -651,18 +703,18 @@ def _normalize_question_keys(data: dict) -> dict:
     return normalized
 
 
-def validate_questions(data: dict, question_type: str = "单选题") -> list:
+def validate_questions(data: dict, question_type: str = "单选题", expected: int = 3) -> list:
     if not isinstance(data, dict):
         raise ValueError("模型返回的 JSON 顶层不是对象。")
     data = _normalize_question_keys(data)
     questions = data.get("questions")
     if not isinstance(questions, list) or not questions:
         raise ValueError("返回的题目列表为空或格式错误。")
-    if len(questions) != 3:
-        if len(questions) > 3:
-            questions = questions[:3]
+    if len(questions) != expected:
+        if len(questions) > expected:
+            questions = questions[:expected]
         else:
-            raise ValueError(f"返回的题目数量为 {len(questions)}，不是 3 道。")
+            raise ValueError(f"返回的题目数量为 {len(questions)}，期望 {expected} 道。")
 
     is_multi = (question_type == "多选题")
 
@@ -684,13 +736,9 @@ def validate_questions(data: dict, question_type: str = "单选题") -> list:
                 # 模型返回了单个整数，包装成列表（虽然不理想，但兼容）
                 raw_answer = [raw_answer] if raw_answer is not None else [0]
             answer_index = _coerce_answer_index(raw_answer, len(options))
-            # 确保多选题至少有 2 个答案
-            if isinstance(answer_index, list) and len(answer_index) < 2:
-                # 补充一个不同的索引
-                for candidate in range(len(options)):
-                    if candidate not in answer_index:
-                        answer_index = sorted(answer_index + [candidate])
-                        break
+            # 注意：多选题答案不足 2 个时不在此处"猜测补齐"——补齐会猜错正确答案。
+            # 该缺陷交由 _is_question_defective 检测，在 generate_questions 中触发重试，
+            # 重试仍失败则丢弃该题（见 generate_questions）。
         else:
             # 单选题：确保 answer_index 是 int
             if isinstance(raw_answer, (list, tuple)):
@@ -739,72 +787,151 @@ def _check_answer_leaked(question_text: str, options: list, answer_index) -> boo
     return False
 
 
-def _has_critical_defect(questions: list) -> bool:
-    """检查题目是否存在严重缺陷（选项缺失过多或题干泄露答案），需要触发重试"""
-    for q in questions:
-        opts = q.get("options", [])
-        # 如果超过 2 个选项是占位符或为空，视为严重缺陷
-        placeholder_count = sum(
-            1 for o in opts
-            if not o or "选项缺失" in str(o) or "Option missing" in str(o)
-        )
-        if placeholder_count >= 2:
+def _is_question_defective(q: dict, question_type: str = "单选题") -> bool:
+    """检查单道题是否存在严重缺陷：选项残缺、题干泄露答案、多选答案不足。"""
+    opts = q.get("options", [])
+    placeholder_count = sum(
+        1 for o in opts
+        if not o or "选项缺失" in str(o) or "Option missing" in str(o)
+    )
+    if placeholder_count >= 2:
+        return True
+
+    answer_idx = q.get("answer_index", 0)
+    if _check_answer_leaked(q.get("question", ""), opts, answer_idx):
+        return True
+
+    # 多选题必须有至少 2 个正确答案，否则视为缺陷（不猜、不补齐）
+    if question_type == "多选题":
+        if not isinstance(answer_idx, (list, tuple)) or len(answer_idx) < 2:
             return True
-        # 检查题干是否泄露了正确答案
-        answer_idx = q.get("answer_index", 0)
-        question_text = q.get("question", "")
-        if _check_answer_leaked(question_text, opts, answer_idx):
-            return True
+
     return False
+
+
+def _has_critical_defect(questions: list, question_type: str = "单选题") -> bool:
+    """检查题目列表中是否存在严重缺陷，需要触发重试。"""
+    return any(_is_question_defective(q, question_type) for q in questions)
+
+
+def _describe_defect(q: dict, question_type: str = "单选题") -> str:
+    """返回某道题的缺陷原因，用于重试提示。"""
+    opts = q.get("options", [])
+    placeholder_count = sum(
+        1 for o in opts
+        if not o or "选项缺失" in str(o) or "Option missing" in str(o)
+    )
+    if placeholder_count >= 2:
+        return "生成的题目选项残缺过多，正在尝试重新生成..."
+    if _check_answer_leaked(q.get("question", ""), opts, q.get("answer_index", 0)):
+        return "检测到题干泄露了答案内容，正在尝试重新生成..."
+    if question_type == "多选题":
+        return "多选题的正确答案不足 2 个，正在尝试重新生成..."
+    return "生成的题目存在缺陷，正在尝试重新生成..."
+
+
+def build_supplement_prompt(note: str, subject: str, grade: str, question_type: str,
+                            need: int, used_questions: list, used_points: list,
+                            defect_reason: str = "") -> str:
+    """为"补足缺陷题"构造专用 user prompt：只补 need 道，避开已用题干/知识点，并提示修复上轮的缺陷。"""
+    base = build_user_prompt(note, subject, grade, question_type)
+    avoid_q = "\n".join(f"- {q}" for q in used_questions) if used_questions else "（无）"
+    avoid_kp = "、".join(used_points) if used_points else "（无）"
+    fix_hint = (
+        f"\n【重要】上一轮生成的题目存在缺陷：{defect_reason}。请务必避免同类问题，"
+        f"确保每道题答案正确、选项完整、题干不泄露答案。"
+        if defect_reason else ""
+    )
+    return (
+        f"{base}\n\n"
+        f"【补题任务 —— 必须遵守】\n"
+        f"上一轮题目中部分存在缺陷已被剔除，请**只生成 {need} 道**新题来补足，"
+        f"而不是重新生成 3 道。返回的 questions 数组恰好包含 {need} 个元素。\n"
+        f"这些新题必须避开以下已使用的题干（不得重复或换皮）：\n{avoid_q}\n"
+        f"并尽量避开已使用的知识点：{avoid_kp}。"
+        f"{fix_hint}"
+    )
 
 
 # 第6周工程优化：严格限制 AI 输出范围，加入重试机制防止幻觉污染。
 def generate_questions(note: str, subject: str, grade: str, question_type: str = "单选题", max_retries: int = 2) -> list:
+    """生成恰好 3 道健康题。
+
+    策略：先正常生成 3 道；若其中有缺陷题，不直接丢弃，而是发起"补题"请求，
+    要求模型只生成缺失数量的新题并避开已用题干/知识点，直到凑满 3 道或用尽重试。
+    全程不猜测、不补齐答案，因此不会因"补答案"产生错误答案。
+    """
     client = get_client()
+    TARGET = 3
+    good = []            # 已确认健康的题
+    seen_questions = []  # 已使用的题干，补题时要求避开
+    seen_points = []     # 已使用的知识点
     last_error = None
-    
-    for attempt in range(max_retries + 1):
+
+    def _call(messages, temperature, expected=3):
+        resp = client.chat.completions.create(
+            model=MODEL_NAME, messages=messages, temperature=temperature,
+        )
+        content = resp.choices[0].message.content or ""
+        return validate_questions(extract_json(content), question_type, expected=expected)
+
+    # ---- 第一轮：正常生成 3 道 ----
+    try:
+        batch = _call([
+            {"role": "system", "content": build_system_prompt(subject, grade, question_type)},
+            {"role": "user", "content": build_user_prompt(note, subject, grade, question_type)},
+        ], temperature=0.3)
+    except Exception as exc:
+        raise exc
+
+    for q in batch:
+        if _is_question_defective(q, question_type):
+            last_error = _describe_defect(q, question_type)
+        else:
+            good.append(q)
+            seen_questions.append(q["question"])
+            seen_points.append(q["knowledge_point"])
+
+    # ---- 补足轮：缺陷题用补题 prompt 重新生成，直到凑满 TARGET ----
+    attempt = 0
+    while len(good) < TARGET and attempt < max_retries:
+        attempt += 1
+        need = TARGET - len(good)
+        reason = last_error or "生成题目存在缺陷"
+        supplement_prompt = build_supplement_prompt(
+            note, subject, grade, question_type, need,
+            seen_questions, seen_points, reason,
+        )
         try:
-            response = client.chat.completions.create(
-                model=MODEL_NAME,
-                messages=[
-                    {"role": "system", "content": build_system_prompt(subject, grade, question_type)},
-                    {"role": "user", "content": build_user_prompt(note, subject, grade, question_type)},
-                ],
-                temperature=0.3 if attempt == 0 else 0.5,
-            )
-            resp_content = response.choices[0].message.content or ""
-            data = extract_json(resp_content)
-            questions = validate_questions(data, question_type)
-            
-            if _has_critical_defect(questions) and attempt < max_retries:
-                for q in questions:
-                    opts = q.get("options", [])
-                    placeholder_count = sum(
-                        1 for o in opts
-                        if not o or "选项缺失" in str(o) or "Option missing" in str(o)
-                    )
-                    if placeholder_count >= 2:
-                        last_error = "生成的题目选项残缺过多，正在尝试重新生成..."
-                        break
-                    if _check_answer_leaked(q.get("question", ""), opts, q.get("answer_index", 0)):
-                        last_error = "检测到题干泄露了答案内容，正在尝试重新生成..."
-                        break
-                else:
-                    last_error = "生成的题目存在缺陷，正在尝试重新生成..."
-                continue
-                
-            return questions
-            
+            batch = _call([
+                {"role": "system", "content": build_system_prompt(subject, grade, question_type)},
+                {"role": "user", "content": supplement_prompt},
+            ], temperature=0.5, expected=need)
         except Exception as exc:
             last_error = exc
-            if attempt < max_retries:
+            continue
+
+        for q in batch:
+            if len(good) >= TARGET:
+                break
+            # 补题若仍与已用题干重复，视为无效，跳过
+            if q["question"] in seen_questions:
+                last_error = "补题与题干重复，正在尝试重新生成..."
                 continue
-            raise
-    
-    if last_error:
-        raise last_error if isinstance(last_error, Exception) else ValueError(str(last_error))
-    raise ValueError("生成题目失败：已达到最大重试次数。")
+            if _is_question_defective(q, question_type):
+                last_error = _describe_defect(q, question_type)
+                continue
+            good.append(q)
+            seen_questions.append(q["question"])
+            seen_points.append(q["knowledge_point"])
+
+    if good:
+        # 尽力补足：凑满则返回 3 道；确实补不齐时按实际数量返回，题数会少于 3
+        return good[:TARGET]
+
+    raise last_error if isinstance(last_error, Exception) else ValueError(
+        f"生成题目失败：{last_error or '已达到最大重试次数'}。"
+    )
 
 
 # ============ 页面 ============
@@ -830,29 +957,46 @@ note = st.text_area(
     "课程笔记",
     height=260,
     placeholder="在这里粘贴你的课程笔记内容……",
+    max_chars=NOTE_MAX_CHARS,
+    help=f"最多 {NOTE_MAX_CHARS} 字，超出部分无法输入。",
 )
+st.caption(f"📝 当前字数：{len(note)} / {NOTE_MAX_CHARS}")
 
 if st.button("生成题目", type="primary", use_container_width=True):
     note_clean = note.strip()
     if not note_clean:
         st.warning("请先粘贴课程笔记内容。")
-    elif API_KEY == "sk-你的真实key":
-        st.error("请先在代码中把 API_KEY 替换为你自己的真实密钥。")
+    elif len(note_clean) > NOTE_MAX_CHARS:
+        st.warning(f"笔记字数超过 {NOTE_MAX_CHARS} 字，请删减后再生成。")
     else:
-        with st.spinner("正在根据笔记生成题目……"):
-            try:
-                questions = generate_questions(note_clean, subject, grade, question_type)
-                st.session_state["questions"] = questions
-                st.session_state["submitted"] = False
-                st.session_state["is_review_mode"] = False
-                st.session_state["subject"] = subject
-                st.session_state["grade"] = grade
-                st.session_state["question_type"] = question_type
-                st.session_state["note"] = note_clean
-                st.success("题目生成成功，请作答。")
-            except Exception as exc:
-                st.session_state.pop("questions", None)
-                st.error(f"生成题目失败：{exc}")
+        reachable, err = check_ollama_available()
+        if not reachable:
+            st.error(
+                f"⚠️ {err} 请先运行 `ollama serve`，"
+                f"并确认模型 `{MODEL_NAME}` 已拉取（ollama pull {MODEL_NAME}）。"
+            )
+        else:
+            render_ad("generate_wait")  # 广告位：生成等待（低干扰）
+            with st.spinner("正在根据笔记生成题目……"):
+                try:
+                    questions = generate_questions(note_clean, subject, grade, question_type)
+                    st.session_state["questions"] = questions
+                    st.session_state["submitted"] = False
+                    st.session_state["is_review_mode"] = False
+                    st.session_state["subject"] = subject
+                    st.session_state["grade"] = grade
+                    st.session_state["question_type"] = question_type
+                    st.session_state["note"] = note_clean
+                    if len(questions) >= 3:
+                        st.success("题目生成成功，请作答。")
+                    else:
+                        st.warning(
+                            f"题目生成成功，但因部分题目质量未达标且补题未成功，"
+                            f"本次仅生成 {len(questions)} 道。可点「再来一组」重试。"
+                        )
+                except Exception as exc:
+                    st.session_state.pop("questions", None)
+                    st.error(f"生成题目失败：{exc}")
 
 # ============ 答题区 ============
 questions = st.session_state.get("questions")
@@ -904,12 +1048,12 @@ if questions:
                     selected.append(opt_idx)
             user_answers.append(selected)
         else:
-            # 单选题：使用 radio
+            # 单选题：使用 radio，首项为"请选择"空选项，避免用户不操作时被误判为选 A
             choice = st.radio(
                 label=f"第 {idx} 题选项",
-                options=list(range(len(opts))),
+                options=[None] + list(range(len(opts))),
                 index=0,
-                format_func=lambda i, o=opts: o[i],
+                format_func=lambda i, o=opts: "请选择" if i is None else o[i],
                 key=f"q_{idx}",
                 label_visibility="collapsed",
             )
@@ -933,10 +1077,14 @@ if questions:
                 user_display = "、".join(q["options"][i] for i in sorted(user_set)) if user_set else "未选择"
                 correct_display = "、".join(q["options"][i] for i in sorted(correct_set))
             else:
-                # 单选题判分
-                ans = ans if isinstance(ans, int) and 0 <= ans < len(q["options"]) else 0
-                is_right = ans == correct
-                user_display = q["options"][ans]
+                # 单选题判分：未选择视为答错，不再误判为选项 A
+                if ans is None:
+                    is_right = False
+                    user_display = "未选择"
+                else:
+                    ans = ans if isinstance(ans, int) and 0 <= ans < len(q["options"]) else 0
+                    is_right = ans == correct
+                    user_display = q["options"][ans]
                 correct_display = q["options"][correct]
 
             is_review = st.session_state.get("is_review_mode", False)
@@ -973,6 +1121,7 @@ if questions:
                         st.error("移除失败，请重试。")
 
         st.info(f"得分：{score} / {len(questions)}")
+        render_ad("after_score")  # 广告位：判分结果下方
 
         # ---- 操作按钮 ----
         btn_col1, btn_col2 = st.columns(2)
@@ -1213,3 +1362,7 @@ with st.sidebar:
                                         else:
                                             st.error("删除失败，请重试。")
                                 st.divider()
+
+    # 广告位：侧边栏底部（非核心操作区，静态展示）
+    st.divider()
+    render_ad("sidebar")
