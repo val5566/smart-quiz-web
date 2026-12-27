@@ -76,6 +76,18 @@ QUIZ_MODEL_API_KEY=replace-with-your-key
 
 粘贴不超过 800 字的课程笔记，选择学科、年级和题型，点击「生成题目」。提交答案后查看判分和解析；错题会写入本地数据库。侧边栏提供错题重练和学情查看等操作。
 
+## 测试
+
+在项目根目录运行不依赖模型服务的逻辑回归测试：
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+测试会使用临时 SQLite 数据库验证单选/多选判分、模型配置、输出解析、错误提示和反馈/错题数据读写，不会调用 Ollama 或修改项目运行数据库。
+
+端到端运行记录模板见 [`docs/ACCEPTANCE.md`](docs/ACCEPTANCE.md)。按实际情况填写环境、运行结果和证据；未执行的用例应标注原因。
+
 ## 已知限制
 
 - 模型服务须兼容 OpenAI 聊天补全 API；目前验证基线为本机 Ollama 与 `qwen2.5:7b`。第三方云端兼容服务及其 API、模型版本尚未验证，其他服务的特定认证或参数扩展不在应用配置范围内。
@@ -104,5 +116,5 @@ QUIZ_MODEL_API_KEY=replace-with-your-key
 ├── README.md              # 项目说明与启动指南
 ├── LICENSE                # MIT 许可证
 ├── .gitignore             # Git 忽略规则
-└── wrong_questions.db     # 首次运行时创建的本地错题数据库
+└── wrong_questions.db     # 运行时创建的本地错题数据库（已忽略，不纳入仓库）
 ```
