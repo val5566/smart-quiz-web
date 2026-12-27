@@ -1,4 +1,5 @@
 import json
+import os
 import re
 import sqlite3
 from datetime import datetime
@@ -8,11 +9,17 @@ import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 from openai import OpenAI
+from dotenv import load_dotenv
+
+# 从项目根目录的 .env 读取可选配置；已有系统环境变量优先。
+load_dotenv()
 
 # ============ 配置区 ============
-API_KEY = "ollama"                             # 本地模型固定写这个，不需要改
-BASE_URL = "http://localhost:11434/v1"         # 本地 Ollama 的默认地址
-MODEL_NAME = "qwen2.5:7b"                      # 你电脑上跑的模型名字
+DEFAULT_BASE_URL = "http://localhost:11434/v1"
+API_KEY = os.getenv("QUIZ_MODEL_API_KEY", "ollama")
+BASE_URL = os.getenv("QUIZ_MODEL_BASE_URL", DEFAULT_BASE_URL)
+MODEL_NAME = os.getenv("QUIZ_MODEL_NAME", "qwen2.5:7b")
+MODEL_REQUEST_TIMEOUT = 120.0
 DB_PATH = "wrong_questions.db"
 NOTE_MAX_CHARS = 800                           # 笔记字数上限，防止超出模型上下文窗口
 
@@ -53,7 +60,7 @@ st.set_page_config(page_title="AI课程笔记自测", page_icon="📝", layout="
 
 
 def get_client() -> OpenAI:
-    return OpenAI(api_key=API_KEY, base_url=BASE_URL)
+    return OpenAI(api_key=API_KEY, base_url=BASE_URL, timeout=MODEL_REQUEST_TIMEOUT)
 
 
 def check_ollama_available() -> tuple[bool, str]:
@@ -70,8 +77,47 @@ def check_ollama_available() -> tuple[bool, str]:
             if resp.status == 200:
                 return True, ""
             return False, f"Ollama 服务返回异常状态码：{resp.status}"
+    except urllib.error.HTTPError as exc:
+        return False, f"本机 Ollama 服务响应异常（HTTP {exc.code}）。"
+    except (urllib.error.URLError, TimeoutError, OSError):
+        return False, "本机 Ollama 服务未启动或无法连接。"
     except Exception:
-        return False, "无法连接到本地 Ollama 服务。"
+        return False, "本机 Ollama 服务检测失败。"
+
+
+def generation_error_message(exc: Exception) -> str:
+    """将模型/解析异常转换为不含密钥或原始响应的简短提示。"""
+    if isinstance(exc, ValueError):
+        detail = str(exc)
+        if detail.startswith("生成题目失败：") or "题目存在缺陷" in detail or "题目缺陷" in detail:
+            return "多次生成后仍未得到足够合格题目。可补充或简化笔记后重试。"
+        if detail.startswith("返回的题目数量为 "):
+            return "模型返回题数不足或数量不匹配，未能凑齐 3 道题。请重试，或补充课程笔记。"
+        return "模型输出格式不符合要求，暂时无法生成题目。请重试；若持续发生，请检查模型输出能力。"
+
+    error_name = type(exc).__name__
+    status = getattr(exc, "status_code", None)
+    response = getattr(exc, "response", None)
+    if status is None and response is not None:
+        status = getattr(response, "status_code", None)
+
+    if error_name == "APITimeoutError" or isinstance(exc, TimeoutError):
+        return "模型服务响应超时。请确认服务和模型已启动，稍后重试。"
+    if error_name == "APIConnectionError":
+        if BASE_URL.rstrip("/") == DEFAULT_BASE_URL.rstrip("/"):
+            return "无法连接本机 Ollama。请运行 `ollama serve`，确认服务启动后重试。"
+        return "无法连接模型服务。请检查服务地址和网络后重试。"
+    if status in (401, 403) or error_name in ("AuthenticationError", "PermissionDeniedError"):
+        return "模型服务认证失败。请检查 `.env` 或系统环境变量中的 `QUIZ_MODEL_API_KEY` 配置后重试。"
+    if status == 404 or error_name == "NotFoundError":
+        return "模型或接口不可用。请检查模型名称和服务地址后重试。"
+    if status == 429 or error_name == "RateLimitError":
+        return "模型服务当前请求过多。请稍后重试。"
+    if status is not None:
+        if status >= 500:
+            return f"模型服务暂时异常（HTTP {status}）。请稍后重试。"
+        return f"模型服务拒绝了请求（HTTP {status}）。请检查模型配置后重试。"
+    return "模型调用失败。请检查模型服务配置后重试。"
 
 
 # ============ 数据库相关函数 ============
@@ -105,8 +151,59 @@ def init_db():
         # 现有的 INTEGER 值在读取时会被自动处理，无需实际改列类型
         # 只需确保写入时用 json.dumps 即可兼容
         pass
+    # 独立反馈表；CREATE TABLE IF NOT EXISTS 可安全用于已有数据库。
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS question_feedback (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            question TEXT NOT NULL,
+            feedback_type TEXT NOT NULL CHECK (
+                feedback_type IN ('答案可能错误', '解析不清楚')
+            ),
+            created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
     conn.commit()
     conn.close()
+
+
+def save_question_feedback(question: str, feedback_type: str) -> None:
+    """记录题目反馈；与错题记录分表保存，不改动答案或错题状态。"""
+    allowed_types = {"答案可能错误", "解析不清楚"}
+    if feedback_type not in allowed_types:
+        raise ValueError("不支持的反馈类型。")
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        conn.execute(
+            "INSERT INTO question_feedback (question, feedback_type) VALUES (?, ?)",
+            (question, feedback_type),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def get_recent_question_feedback(limit: int = 10) -> tuple[int, list[dict]]:
+    """Return the feedback count and newest feedback entries for the local sidebar."""
+    safe_limit = max(1, min(int(limit), 50))
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        total = conn.execute("SELECT COUNT(*) FROM question_feedback").fetchone()[0]
+        rows = conn.execute(
+            """
+            SELECT question, feedback_type, created_at
+            FROM question_feedback
+            ORDER BY created_at DESC, id DESC
+            LIMIT ?
+            """,
+            (safe_limit,),
+        ).fetchall()
+        recent = [
+            {"question": question, "feedback_type": feedback_type, "created_at": created_at}
+            for question, feedback_type, created_at in rows
+        ]
+        return total, recent
+    finally:
+        conn.close()
 
 
 def is_question_exists(question_text: str) -> bool:
@@ -675,6 +772,18 @@ def _coerce_answer_index(answer_index, options_count=4):
     return idx
 
 
+def _is_answer_correct(correct_answer, user_answer, options_count: int) -> bool:
+    """按单选/多选规则判断答案，不负责展示答案文本。"""
+    correct = _coerce_answer_index(correct_answer, options_count)
+    if isinstance(correct, list):
+        selected = set(user_answer) if isinstance(user_answer, list) else set()
+        return selected == set(correct)
+    if user_answer is None:
+        return False
+    selected = user_answer if isinstance(user_answer, int) and 0 <= user_answer < options_count else 0
+    return selected == correct
+
+
 def _normalize_question_keys(data: dict) -> dict:
     """将中文键名统一映射为英文键名"""
     key_map = {
@@ -969,11 +1078,17 @@ if st.button("生成题目", type="primary", use_container_width=True):
     elif len(note_clean) > NOTE_MAX_CHARS:
         st.warning(f"笔记字数超过 {NOTE_MAX_CHARS} 字，请删减后再生成。")
     else:
-        reachable, err = check_ollama_available()
+        st.session_state["note"] = note_clean
+        # Ollama 专用的 /api/tags 预检只适用于默认地址；其他兼容接口
+        # 由后续 OpenAI 客户端请求直接验证，避免误判成 Ollama 不可用。
+        if BASE_URL.rstrip("/") == DEFAULT_BASE_URL.rstrip("/"):
+            reachable, err = check_ollama_available()
+        else:
+            reachable, err = True, ""
         if not reachable:
             st.error(
-                f"⚠️ {err} 请先运行 `ollama serve`，"
-                f"并确认模型 `{MODEL_NAME}` 已拉取（ollama pull {MODEL_NAME}）。"
+                f"⚠️ {err} 请运行 `ollama serve`，并确认模型 `{MODEL_NAME}` 已拉取。"
+                "笔记已保留，服务恢复后可再次点击「生成题目」。"
             )
         else:
             render_ad("generate_wait")  # 广告位：生成等待（低干扰）
@@ -991,12 +1106,15 @@ if st.button("生成题目", type="primary", use_container_width=True):
                         st.success("题目生成成功，请作答。")
                     else:
                         st.warning(
-                            f"题目生成成功，但因部分题目质量未达标且补题未成功，"
-                            f"本次仅生成 {len(questions)} 道。可点「再来一组」重试。"
+                            f"本次仅生成 {len(questions)} / 3 道合格题目。"
+                            "笔记已保留，可点「再来一组」重试。"
                         )
                 except Exception as exc:
                     st.session_state.pop("questions", None)
-                    st.error(f"生成题目失败：{exc}")
+                    st.error(
+                        f"{generation_error_message(exc)} "
+                        "笔记已保留；修正服务或模型配置后，可再次点击「生成题目」。"
+                    )
 
 # ============ 答题区 ============
 questions = st.session_state.get("questions")
@@ -1069,21 +1187,19 @@ if questions:
             correct = _coerce_answer_index(q.get("answer_index"), len(q["options"]))
             is_multi = isinstance(correct, list)
 
+            is_right = _is_answer_correct(correct, ans, len(q["options"]))
             if is_multi:
                 # 多选题判分：用户选中的索引集合必须与正确答案集合完全一致
                 user_set = set(ans) if isinstance(ans, list) else set()
                 correct_set = set(correct)
-                is_right = user_set == correct_set
                 user_display = "、".join(q["options"][i] for i in sorted(user_set)) if user_set else "未选择"
                 correct_display = "、".join(q["options"][i] for i in sorted(correct_set))
             else:
                 # 单选题判分：未选择视为答错，不再误判为选项 A
                 if ans is None:
-                    is_right = False
                     user_display = "未选择"
                 else:
                     ans = ans if isinstance(ans, int) and 0 <= ans < len(q["options"]) else 0
-                    is_right = ans == correct
                     user_display = q["options"][ans]
                 correct_display = q["options"][correct]
 
@@ -1109,6 +1225,22 @@ if questions:
             st.markdown(f"- 正确答案：{correct_display}")
             if q.get("explanation"):
                 st.markdown(f"- 解析：{q['explanation']}")
+
+            with st.expander("反馈这道题", expanded=False):
+                feedback_key = abs(hash(q["question"]))
+                feedback_type = st.radio(
+                    "反馈类型",
+                    ["请选择", "答案可能错误", "解析不清楚"],
+                    index=0,
+                    key=f"feedback_type_{idx}_{feedback_key}",
+                    horizontal=True,
+                )
+                if st.button("提交反馈", key=f"feedback_submit_{idx}_{feedback_key}"):
+                    if feedback_type == "请选择":
+                        st.warning("请先选择反馈类型。")
+                    else:
+                        save_question_feedback(q["question"], feedback_type)
+                        st.success("反馈已记录，谢谢。")
 
             # 重练模式下，答对的题显示"已掌握"按钮
             if is_review and is_right:
@@ -1144,7 +1276,10 @@ if questions:
                                     del st.session_state[k]
                             st.rerun()
                         except Exception as exc:
-                            st.error(f"重新生成失败：{exc}")
+                            st.error(
+                                f"{generation_error_message(exc)} "
+                                "当前题目和笔记仍保留，可继续重试。"
+                            )
                 else:
                     st.warning("未找到之前的笔记内容，请返回上方重新粘贴笔记。")
         with btn_col2:
@@ -1362,6 +1497,16 @@ with st.sidebar:
                                         else:
                                             st.error("删除失败，请重试。")
                                 st.divider()
+
+    with st.expander("💬 题目反馈", expanded=False):
+        feedback_total, recent_feedback = get_recent_question_feedback(limit=10)
+        st.caption(f"反馈总数：{feedback_total}")
+        if recent_feedback:
+            for feedback in recent_feedback:
+                st.markdown(f"**{feedback['feedback_type']}** · {feedback['created_at']}")
+                st.text(feedback["question"])
+        else:
+            st.caption("暂时没有题目反馈。")
 
     # 广告位：侧边栏底部（非核心操作区，静态展示）
     st.divider()
